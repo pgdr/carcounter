@@ -6,7 +6,7 @@ import sqlite3
 import time
 from collections import namedtuple
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -29,12 +29,24 @@ MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
 CarCount = namedtuple(
     "CarCount",
-    "image_sha256 computed_at_utc"
-    "car_count source_url"
-    "image_mime_type image_width image_height image_bytes"
-    "model_name confidence iou_threshold image_size"
-    "counted_classes ",
+    [
+        "image_sha256",
+        "computed_at_utc",
+        "car_count",
+        "source_url",
+        "image_mime_type",
+        "image_width",
+        "image_height",
+        "image_bytes",
+        "model_name",
+        "confidence",
+        "iou_threshold",
+        "image_size",
+        "counted_classes",
+    ],
 )
+
+Result = namedtuple("Result", ["timestamp", "count"])
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS car_counts (
@@ -66,10 +78,6 @@ VALUES ({", ".join("?" for _ in CarCount._fields)})
 """
 
 
-def utc_now_iso():
-    return datetime.now().isoformat(timespec="seconds")
-
-
 def initialize_database():
     database = DATABASE.expanduser().resolve()
     database.parent.mkdir(parents=True, exist_ok=True)
@@ -87,49 +95,44 @@ def download_image():
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
     }
-
-    chunks = []
-    downloaded = 0
+    data = bytearray()
 
     with requests.get(
         URL,
-        params={"_": str(time.time_ns())},
+        params={"_": time.time_ns()},
         headers=headers,
         timeout=(TIMEOUT, TIMEOUT),
         stream=True,
     ) as response:
         response.raise_for_status()
+        mime_type = response.headers.get(
+            "Content-Type", ""
+        ).partition(";")[0]
+        mime_type = mime_type.strip().lower() or None
 
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-
-            downloaded += len(chunk)
-            if downloaded > MAX_IMAGE_BYTES:
+        for chunk in response.iter_content(64 * 1024):
+            data.extend(chunk)
+            if len(data) > MAX_IMAGE_BYTES:
                 raise ValueError(
                     f"Image exceeds the {MAX_IMAGE_BYTES}-byte limit."
                 )
 
-            chunks.append(chunk)
-
-        mime_type = response.headers.get("Content-Type")
-        if mime_type:
-            mime_type = mime_type.split(";", 1)[0].strip().lower()
-
-    image_bytes = b"".join(chunks)
+    image_bytes = bytes(data)
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     return image_bytes, image, mime_type
 
 
 def find_cached_result(connection, image_hash):
-    return connection.execute(
+    row = connection.execute(
         """
-        SELECT car_count, computed_at_utc
+        SELECT computed_at_utc, car_count
         FROM car_counts
         WHERE image_sha256 = ?
         """,
         (image_hash,),
     ).fetchone()
+
+    return Result(*row) if row else None
 
 
 def count_objects(image):
@@ -147,16 +150,10 @@ def count_objects(image):
     if result.boxes is None:
         return 0
 
-    names = result.names
     return sum(
-        str(names[int(class_id)]).lower() in CLASSES
+        str(result.names[int(class_id)]).lower() in CLASSES
         for class_id in result.boxes.cls.detach().cpu().tolist()
     )
-
-
-def insert_result(connection, row):
-    with connection:
-        connection.execute(INSERT_SQL, row)
 
 
 def main():
@@ -168,7 +165,9 @@ def main():
         if result is None:
             row = CarCount(
                 image_sha256=image_hash,
-                computed_at_utc=utc_now_iso(),
+                computed_at_utc=datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                ),
                 car_count=count_objects(image),
                 source_url=URL,
                 image_mime_type=mime_type,
@@ -181,10 +180,13 @@ def main():
                 image_size=IMAGE_SIZE,
                 counted_classes=",".join(sorted(CLASSES)),
             )
-            insert_result(connection, row)
+
+            with connection:
+                connection.execute(INSERT_SQL, row)
+
             result = find_cached_result(connection, image_hash)
 
-        print(f"{result[0]}\t{result[1]}")
+        print(f"{result.count}\t{result.timestamp}")
 
 
 if __name__ == "__main__":
